@@ -108,29 +108,30 @@ MachineSet is an optional operator, installed by deployments that need it. Its A
 | `spec.volumeTemplates[]` | Named templates for per-member Volumes: `name`, optional `metadata`, and a Volume `spec`. |
 | `spec.networkInterfaceTemplates[]` | Named templates for per-member NetworkInterfaces: `name`, optional `metadata`, and a NetworkInterface `spec`. |
 
-In `template.spec.volumes` and `template.spec.networkInterfaces`, a named entry without a source is filled in by name from the respective template section. MachineSet sets it to reference the member's Volume or NetworkInterface created from the template with that name. These entries are durable and belong to the member: they are kept across Machine incarnations.
+Volumes and NetworkInterfaces created from `spec.volumeTemplates[]` and `spec.networkInterfaceTemplates[]` are appended to `template.spec.volumes` and `template.spec.networkInterfaces` as references, after the inline entries, in template order, and under the template's name. These entries are durable and belong to the member: they are kept across Machine incarnations.
 
-Conversely, inline entries are part of the Machine template, so changing them rolls the set. Each new Machine gets them again: ephemeral volumes, ephemeral interfaces, and local disks are created anew, while referenced Volumes and NetworkInterfaces are reattached.
+Conversely, inline entries are part of the Machine template, so changing them rolls the set. Each new Machine gets them again: ephemeral volumes, ephemeral interfaces, and local disks are created anew, while referenced Volumes and NetworkInterfaces are reattached. IronCore boots from the first volume, so the root disk is the first inline volume, or the first Volume template if there are no inline volumes.
 
-MachineSet copies the templates to every member and does not check whether a value makes sense for more than one member. A fixed IP, prefix, VirtualIP reference, hostname, or inline reference to an existing Volume or NetworkInterface is copied to every member, which can result in duplicate addresses or members that do not come up. IronCore's controllers handle invalid values as for any Machine, Volume, or NetworkInterface. Making the templates fit the number of members is the user's responsibility.
+MachineSet copies the templates to every member and does not check whether a value makes sense for more than one member. A fixed IP, prefix, VirtualIP reference, hostname, or inline reference to an existing Volume or NetworkInterface is copied to every member, which can result in duplicate addresses or members that do not come up. Likewise, an inline entry with the same name as a template makes IronCore reject the Machine. IronCore's controllers handle invalid values as for any Machine, Volume, or NetworkInterface. Making the templates fit the number of members is the user's responsibility.
 
 A member's network identity consists of its NetworkInterfaces created from templates, with their IPs, prefixes, and VirtualIP. Attaching the same NetworkInterfaces to every new Machine keeps this identity. An ephemeral NetworkInterface defined inline gets new addresses with every new Machine.
 
 ### Template changes
 
-Once a set is defined, the set definition remains mutable, but the behavior on change depends on the resource and sometimes the specific property. In most cases, instances are not mutated by the MachineSet controller, and changes will be applied either on rollout, or scale-up.
+Once a set is defined, the set definition remains mutable, but the behavior on change depends on the resource and sometimes the specific property. In most cases, instances are not mutated by the MachineSet controller, and changes will be applied either on rollout, or when Volumes, NetworkInterfaces, or Machines are created later.
 
 | Change | Effect |
 | --- | --- |
 | `template.metadata` | Applied to existing Machines. |
 | `template.spec`, except `power` | Rolls the set (see [Rollout](#rollout)). |
 | `template.spec.power` | Value only applies on Machine creation. |
-| `volumeTemplates`, `networkInterfaceTemplates` | Applies only to Volumes and NetworkInterfaces created after the change. |
+| Contents of `volumeTemplates`, `networkInterfaceTemplates` | Applies only to Volumes and NetworkInterfaces created after the change. |
+| Adding, removing, or reordering templates | Rolls the set, because it changes each Machine's volumes or network interfaces. |
 | `replicas` | Applies at once. |
 
 `power` is excluded from rolling, because a change of power state should not replace Machines. Other fields can be excluded the same way later, for example fields that IronCore can change on a running Machine.
 
-MachineSet never changes existing Volumes or NetworkInterfaces. To add a data disk or network interface to every member, add a template and an entry that names it; the entry rolls the set, and each member's new Machine gets its new resource. Removing an entry also rolls the set, removing the reference, but leaving the dangling resources in place.
+MachineSet never changes existing Volumes or NetworkInterfaces. To add a data disk or network interface to every member, add a template; this rolls the set, and each member's new Machine gets its new resource. Removing a template also rolls the set, removing the reference, but leaving the dangling resources in place.
 
 Only the template is compared. A change to the content behind a reference, such as new ignition data in the same Secret or a new image pushed to the same tag, does not roll the set. Each new Machine uses the content that is current when it is created.
 
@@ -161,17 +162,14 @@ spec:
                 dataSource:
                   osImage:
                     image: registry.example.org/images/my-image:v1
-        - name: data                     # filled in from volumeTemplates[data]
-      networkInterfaces:
-        - name: primary                  # filled in from networkInterfaceTemplates[primary]
-  volumeTemplates:                       # changes apply only to new Volumes
+  volumeTemplates:                       # appended as references; changes apply only to new Volumes
     - name: data
       spec:
         volumeClassRef:
           name: my-volume-class
         resources:
           storage: 100Gi
-  networkInterfaceTemplates:             # changes apply only to new NetworkInterfaces
+  networkInterfaceTemplates:             # appended as references; changes apply only to new NetworkInterfaces
     - name: primary
       spec:
         networkRef:
@@ -214,7 +212,7 @@ MachineSet creates Machines for members that have none, one at a time, in ascend
 
 1. Waits until the member's previous Machine is gone and has released the member's Volumes and NetworkInterfaces.
 2. Creates the member's Volumes and NetworkInterfaces from the current templates if they do not exist yet.
-3. Creates the Machine from the current template, with the entries filled in by name.
+3. Creates the Machine from the current template, with the template entries appended.
 
 As with StatefulSet, MachineSet does not check that the objects the template references exist, such as the MachineClass or the ignition Secret. A Machine with a bad or missing reference does not come up, which halts further progress (see [Machine health](#machine-health)).
 
@@ -222,7 +220,7 @@ A Machine on an unreachable pool cannot finish deleting, so its member waits (se
 
 ### Rollout
 
-A Machine is outdated when the template's `spec`, apart from fields excluded from rolling, differs from the one it was created with.
+A Machine is outdated when its template differs from the current one: the `spec`, apart from fields excluded from rolling, or the list of Volume and NetworkInterface templates.
 
 A rollout starts only when every requested member has a Machine that has come up, so members without a Machine are created first, in ascending order (see [Creating Machines](#creating-machines)). MachineSet then replaces outdated Machines one at a time, highest ordinal first: it deletes the Machine and creates it again from the latest template.
 
@@ -243,9 +241,11 @@ Deleting the MachineSet deletes only its Machines. Volumes and NetworkInterfaces
 | `observedGeneration` | Generation observed by the controller. |
 | `replicas` | Existing Machines of the set. |
 | `readyReplicas` | Machines that have come up (see [Machine health](#machine-health)). A later shutdown does not change this. |
-| `updatedReplicas` | Machines created from the current template. |
-| `updateRevision` | Identifier of the current template, apart from fields excluded from rolling. |
+| `updatedReplicas` | Machines created from the current template and list of templates. |
+| `updateRevision` | Identifier of the current template and list of templates, apart from fields excluded from rolling. |
 | `conditions` | `Ready` and `Progressing`. The reason and message name the blocking ordinal or object. |
+
+How revisions are computed and stored is left to the implementation; for example, MachineSet may record them as [ControllerRevisions](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#revision-history), as StatefulSet does.
 
 `Ready` is `True` when every requested member has a Machine that has come up. Power state does not affect it. `Progressing` is `True` while MachineSet has work left: creating, replacing, or deleting Machines. It stays `True` while that work is blocked, and the reason names the blocking member or object, for example a Machine that has not come up or is waiting for capacity, or a name conflict. It is `False` only when nothing is left to do. As with StatefulSet, there is no progress deadline; users and tools that need one apply their own timeout.
 
@@ -260,8 +260,8 @@ Deleting the MachineSet deletes only its Machines. Volumes and NetworkInterfaces
 
 ## Testing Strategy
 
-- **Unit and envtest:** filling in entries by name, rollout detection with `power` excluded, adoption by name and `NameConflict` for Machines, and status.
-- **End to end** (IronCore e2e suite), on a multi-host environment with network-attached Volumes and IronCore networking: provisioning, a rollout after a Machine template change including the image of an inline root volume, recreation after eviction, scale-down and scale-up, set deletion and recreation, and capacity shortage. After each recreation, check that Volumes, IPs, prefixes, VirtualIPs, and interface order from templates are unchanged and inline ephemeral volumes are new. Check that a rollout replaces one Machine at a time, highest ordinal first; that changes to `power` or to Volume and NetworkInterface templates never roll the set; that a Machine that never comes up stops the rollout and is replaced once the template is fixed, without manual deletion; and that a Machine shut down after coming up does not stop it.
+- **Unit and envtest:** appending template entries, rollout detection with `power` excluded, adoption by name and `NameConflict` for Machines, and status.
+- **End to end** (IronCore e2e suite), on a multi-host environment with network-attached Volumes and IronCore networking: provisioning, a rollout after a Machine template change including the image of an inline root volume, recreation after eviction, scale-down and scale-up, set deletion and recreation, and capacity shortage. After each recreation, check that Volumes, IPs, prefixes, VirtualIPs, and interface order from templates are unchanged and inline ephemeral volumes are new. Check that a rollout replaces one Machine at a time, highest ordinal first; that adding a template rolls the set, while changes to `power` or to the contents of Volume and NetworkInterface templates do not; that a Machine that never comes up stops the rollout and is replaced once the template is fixed, without manual deletion; and that a Machine shut down after coming up does not stop it.
 
 ## Alternatives
 
@@ -295,7 +295,7 @@ An earlier draft used a MachineSet-specific subset of the Machine spec with its 
 
 MachineSet could push Volume size or encryption changes from the templates to existing Volumes. Volumes and NetworkInterfaces are first-class API objects that users can change directly, so MachineSet leaves them alone and applies template changes only to resources it creates later.
 
-#### StatefulSet behaviour for stuck rollouts
+#### StatefulSet behavior for stuck rollouts
 
 With its default ordered policy, StatefulSet waits for a Pod that never becomes ready, even after the template is fixed. The user must also delete the stuck Pod, which the Kubernetes documentation describes as a known issue. MachineSet instead replaces an outdated Machine that has not come up straight away (see [Rollout](#rollout)), so fixing the template is enough. This disrupts nothing, because such a Machine is not serving.
 
