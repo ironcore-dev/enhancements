@@ -110,7 +110,7 @@ MachineSet is an optional operator, installed by deployments that need it. Its A
 
 Volumes and NetworkInterfaces created from `spec.volumeTemplates[]` and `spec.networkInterfaceTemplates[]` are appended to `template.spec.volumes` and `template.spec.networkInterfaces` as references, after the inline entries, in template order, and under the template's name. These entries are durable and belong to the member: they are kept across Machine incarnations.
 
-Conversely, inline entries are part of the Machine template, so changing them rolls the set. Each new Machine gets them again: ephemeral volumes, ephemeral interfaces, and local disks are created anew, while referenced Volumes and NetworkInterfaces are reattached. IronCore boots from the first volume, so the root disk is the first inline volume, or the first Volume template if there are no inline volumes.
+Conversely, inline entries are part of the Machine template, so changing them rolls the set. Each new Machine gets them again: ephemeral volumes, ephemeral interfaces, and local disks are created anew, while referenced Volumes and NetworkInterfaces are reattached.
 
 MachineSet copies the templates to every member and does not check whether a value makes sense for more than one member. A fixed IP, prefix, VirtualIP reference, hostname, or inline reference to an existing Volume or NetworkInterface is copied to every member, which can result in duplicate addresses or members that do not come up. Likewise, an inline entry with the same name as a template makes IronCore reject the Machine. IronCore's controllers handle invalid values as for any Machine, Volume, or NetworkInterface. Making the templates fit the number of members is the user's responsibility.
 
